@@ -11,20 +11,20 @@ This script processes text files containing CVE references and SUSE Bugzilla IDs
 standardizing them into a clean, uniform AsciiDoc list format.
 
 Key capabilities:
-  - Validates SUSE CVE URLs (checks for 404s) and applies AsciiDoc link formatting.
-  - Queries the SUSE Bugzilla REST API to find missing Bug IDs for a given CVE.
-  - Performs reverse-lookups to find missing CVEs from a given Bugzilla ID.
-  - Normalizes bullet points and list indentation.
-  - Groups multiple Bugzilla references (bsc#, boo#, bnc#) at the end of a line
+- Validates SUSE CVE URLs (checks for 404s) and applies AsciiDoc link formatting.
+- Queries the SUSE Bugzilla REST API to find missing Bug IDs for a given CVE.
+- Performs reverse-lookups to find missing CVEs from a given Bugzilla ID.
+- Normalizes bullet points and list indentation.
+- Groups multiple Bugzilla references (bsc#, boo#, bnc#) at the end of a line
     into a single formatted block.
-  - Normalize boo#, bnc# references to bsc#
-  - Formats FATE references (fate#) into valid AsciiDoc links.
-  - Always appends a wrapped summary of all trackers (Security fixes & Bugs mentioned)
+- Normalize boo#, bnc# references to bsc#
+- Formats FATE references (fate#) into valid AsciiDoc links.
+- Always appends a wrapped summary of all trackers (Security fixes & Bugs mentioned)
     at the bottom of the output file.
-  - "Tracker summary" mode (-b) to output ONLY the wrapped summary, skipping the
+- "Tracker summary" mode (-b) to output ONLY the wrapped summary, skipping the
     formatted text entirely.
-  - Automatically detects and drops duplicate entries to keep lists clean.
-  - Securely manages the Bugzilla API token using the system keyring.
+- Automatically detects and drops duplicate entries to keep lists clean.
+- Securely manages the Bugzilla API token using the system keyring.
 """
 
 import argparse
@@ -109,6 +109,7 @@ def process_cve_file(input_filepath: Path, output_filepath: Path, api_token: str
     invalid_cves_report = []
     duplicates_report = []
     seen_processed_lines = set()  # Tracks processed lines to prevent duplicates
+    bugzilla_cache = {}
 
     # Collections for the summary block
     summary_cves = []
@@ -122,6 +123,27 @@ def process_cve_file(input_filepath: Path, output_filepath: Path, api_token: str
     def has_tracker(text: str) -> bool:
         """Helper to check if a line has either a CVE, Bugzilla ID, or FATE ID."""
         return bool(cve_pattern.search(text) or bug_id_extractor.search(text) or fate_extractor.search(text))
+
+    def fetch_bugzilla_bugs(lookup_key: str) -> list:
+        if lookup_key in bugzilla_cache:
+            return bugzilla_cache[lookup_key]
+        api_url = f"https://bugzilla.suse.com/rest/bug/{lookup_key}"
+        try:
+            response = requests.get(api_url, headers=headers, timeout=10)
+            response.raise_for_status()
+            data = response.json()
+            bugs = data.get("bugs") or []
+            bugzilla_cache[lookup_key] = bugs
+            time.sleep(0.5)
+            return bugs
+        except requests.RequestException as e:
+            print(f"  -> Error querying Bugzilla for {lookup_key}: {e}")
+            bugzilla_cache[lookup_key] = []
+            time.sleep(0.5)
+            return []
+
+    def unique_preserve(seq):
+        return list(dict.fromkeys(seq))
 
     with open(input_filepath, 'r', encoding='utf-8') as infile, open(output_filepath, 'w', encoding='utf-8') as outfile:
         lines = infile.readlines()
@@ -160,73 +182,67 @@ def process_cve_file(input_filepath: Path, output_filepath: Path, api_token: str
                     outfile.write('\n')
                 continue
 
-            cve_match = cve_pattern.search(clean_line)
-            bug_match = bug_id_extractor.search(clean_line)
-            fate_match = fate_extractor.search(clean_line)
+            cve_ids = unique_preserve(cve_pattern.findall(clean_line))
+            bug_ids = unique_preserve(bug_id_extractor.findall(clean_line))
+            fate_ids = unique_preserve(fate_extractor.findall(clean_line))
 
             # If the line has NEITHER a CVE, a Bug ID, nor a FATE ID write it as-is and continue
-            if not cve_match and not bug_match and not fate_match:
+            if not cve_ids and not bug_ids and not fate_ids:
                 if not bugs_only:
                     outfile.write(clean_line + '\n')
                 continue
 
             # Provide a clean, single-line progress update
-            tracker_name = cve_match.group(1) if cve_match else (f"bug bsc#{bug_match.group(1)}" if bug_match else f"fate#{fate_match.group(1)}")
+            tracker_name = ", ".join(cve_ids) if cve_ids else (
+                ", ".join(f"bsc#{b}" for b in bug_ids) if bug_ids else ", ".join(f"fate#{f}" for f in fate_ids)
+            )
             print(f"[{idx}/{total_lines}] Processing {tracker_name}...")
 
             # Normalize Bullet Point First
             clean_line = re.sub(r'^\s*(?:[-*]\s*)?', '- ', clean_line)
 
-            # Reverse Lookup (If we have a bug ID but NO CVE)
-            if not cve_match and bug_match:
-                bug_id = bug_match.group(1)
-                api_url = f"https://bugzilla.suse.com/rest/bug/{bug_id}"
-                try:
-                    response = requests.get(api_url, headers=headers, timeout=10)
-                    response.raise_for_status()
-                    data = response.json()
+            # Reverse Lookup (If we have bug IDs but NO CVEs)
+            if not cve_ids and bug_ids:
+                discovered_cves = []
+                for bug_id in bug_ids:
+                    for bug_data in fetch_bugzilla_bugs(bug_id):
+                        aliases = bug_data.get("alias") or []
+                        if isinstance(aliases, str):
+                            aliases = [aliases]
+                        for alias in aliases:
+                            discovered_cves.extend(cve_pattern.findall(alias))
+                        if not aliases:
+                            discovered_cves.extend(cve_pattern.findall(bug_data.get("summary", "")))
 
-                    if "bugs" in data and len(data["bugs"]) > 0:
-                        bug_data = data["bugs"][0]
-                        aliases = bug_data.get("alias", [])
-                        found_cves = [a for a in aliases if cve_pattern.search(a)]
+                discovered_cves = unique_preserve(discovered_cves)
+                if discovered_cves:
+                    cve_prefix = ", ".join(discovered_cves)
+                    print(f"  -> Reverse lookup found {cve_prefix} for bug(s) {', '.join(bug_ids)}")
 
-                        if not found_cves:
-                            summary = bug_data.get("summary", "")
-                            summary_match = cve_pattern.search(summary)
-                            if summary_match:
-                                found_cves.append(summary_match.group(1))
+                    if clean_line.startswith('- '):
+                        clean_line = clean_line.replace('- ', f'- {cve_prefix}: ', 1)
+                    else:
+                        clean_line = f"{cve_prefix}: {clean_line}"
 
-                        if found_cves:
-                            injected_cve = found_cves[0]
-                            print(f"  -> Reverse lookup found {injected_cve} for bug {bug_id}")
+                    cve_ids = discovered_cves
 
-                            if clean_line.startswith('- '):
-                                clean_line = clean_line.replace('- ', f'- {injected_cve}: ', 1)
-                            else:
-                                clean_line = f"{injected_cve}: {clean_line}"
-
-                            cve_match = cve_pattern.search(clean_line)
-
-                except requests.RequestException as e:
-                    print(f"  -> Error querying Bugzilla for {bug_id}: {e}")
-
-                time.sleep(0.5)
-
-            # Format CVE URL
-            if cve_match:
-                cve_id = cve_match.group(1)
+            # Format CVE URLs for every CVE on the line (longest-first to avoid substring hits)
+            for cve_id in sorted(cve_ids, key=len, reverse=True):
                 cve_is_valid = is_valid_cve_page(cve_id)
 
                 if cve_is_valid:
-                    if "suse.com/security/cve" not in clean_line:
-                        cve_url = f"https://www.suse.com/security/cve/{cve_id}.html[{cve_id}]"
-                        clean_line = clean_line.replace(cve_id, cve_url, 1)
+                    cve_url = f"https://www.suse.com/security/cve/{cve_id}.html[{cve_id}]"
+                    if cve_url not in clean_line:
+                        clean_line = re.sub(
+                            rf'(?<!\[)\b{re.escape(cve_id)}\b(?!\])',
+                            cve_url,
+                            clean_line,
+                        )
                 else:
                     print(f"  -> Warning: SUSE page for {cve_id} is a 404.")
                     invalid_cves_report.append(f"Line {idx}: {cve_id}")
 
-                    bad_link_pattern = rf"https://www\.suse\.com/security/cve/{cve_id}\.html\[{cve_id}\]"
+                    bad_link_pattern = rf"https://www\.suse\.com/security/cve/{re.escape(cve_id)}\.html\[{re.escape(cve_id)}\]"
                     clean_line = re.sub(bad_link_pattern, cve_id, clean_line)
 
             # Format FATE IDs
@@ -242,19 +258,17 @@ def process_cve_file(input_filepath: Path, output_filepath: Path, api_token: str
 
             if trailing_match:
                 block_text = trailing_match.group(1)
-                bug_ids = bug_id_extractor.findall(block_text)
+                trailing_ids = unique_preserve(bug_id_extractor.findall(block_text))
 
                 clean_line = clean_line[:trailing_match.start()]
                 clean_line = clean_line.rstrip(' ,()')
 
-                unique_bugs = list(dict.fromkeys(bug_ids))
-
-                links = [f"https://bugzilla.suse.com/show_bug.cgi?id={b}[bsc#{b}]" for b in unique_bugs]
+                links = [f"https://bugzilla.suse.com/show_bug.cgi?id={b}[bsc#{b}]" for b in trailing_ids]
                 bug_block = " (" + ", ".join(links) + ")"
 
                 clean_line = f"{clean_line}{bug_block}"
-                if len(unique_bugs) > 1:
-                    print(f"  -> Grouped {len(unique_bugs)} bug reference(s) into a single block")
+                if len(trailing_ids) > 1:
+                    print(f"  -> Grouped {len(trailing_ids)} bug reference(s) into a single block")
 
             else:
                 if bug_id_extractor.search(clean_line):
@@ -263,30 +277,27 @@ def process_cve_file(input_filepath: Path, output_filepath: Path, api_token: str
                         clean_line
                     )
                     print("  -> Formatted inline bug references")
-                elif cve_match:
-                    api_url = f"https://bugzilla.suse.com/rest/bug/{cve_id}"
-                    try:
-                        response = requests.get(api_url, headers=headers, timeout=10)
-                        response.raise_for_status()
-                        data = response.json()
-
-                        if "bugs" in data and len(data["bugs"]) > 0:
-                            bug_id = data["bugs"][0]["id"]
-                            bsc_suffix = f"(https://bugzilla.suse.com/show_bug.cgi?id={bug_id}[bsc#{bug_id}])"
-                            clean_line = f"{clean_line} {bsc_suffix}"
-                        else:
+                elif cve_ids:
+                    collected_bug_ids = []
+                    for cve_id in cve_ids:
+                        bugs = fetch_bugzilla_bugs(cve_id)
+                        if not bugs:
                             print(f"  -> Warning: No Bugzilla entry found for {cve_id}")
+                            continue
+                        for bug_data in bugs:
+                            if "id" in bug_data:
+                                collected_bug_ids.append(str(bug_data["id"]))
 
-                    except requests.RequestException as e:
-                        print(f"  -> Error querying Bugzilla for {cve_id}: {e}")
-
-                    time.sleep(0.5)
+                    collected_bug_ids = unique_preserve(collected_bug_ids)
+                    if collected_bug_ids:
+                        links = [f"https://bugzilla.suse.com/show_bug.cgi?id={b}[bsc#{b}]" for b in collected_bug_ids]
+                        clean_line = f"{clean_line} (" + ", ".join(links) + ")"
 
             # OUTPUT HANDLING
             # 1. Standard Mode Deduplication
             if clean_line in seen_processed_lines:
                 print("  -> Duplicate detected, skipping.")
-                primary_id = cve_match.group(1) if cve_match else (f"bsc#{bug_match.group(1)}" if bug_match else f"fate#{fate_match.group(1)}")
+                primary_id = cve_ids[0] if cve_ids else (f"bsc#{bug_ids[0]}" if bug_ids else f"fate#{fate_ids[0]}")
                 duplicates_report.append(f"Line {idx}: {primary_id}")
                 continue
 
