@@ -97,6 +97,7 @@ _CANONICAL_CVE_RE = re.compile(r"^CVE-\d{4}-\d+$")
 _CHANGES_CVE_HASH_RE = re.compile(r"\b(CVE#\d{4}-\d+)\b", re.IGNORECASE)
 _ISSUE_LINE_RE = re.compile(r"\b(?:bsc|bnc|boo|gh|jsc|fate)#\S+", re.IGNORECASE)
 _INLINE_BSC_RE = re.compile(r"\b(?:bsc|bnc)#(\d+)\b", re.IGNORECASE)
+_BUGZILLA_URL_ID_RE = re.compile(r"show_bug\.cgi\?id=(\d+)", re.IGNORECASE)
 _DEB_BINARY_RE = re.compile(r"^(?P<name>[A-Za-z0-9.+_-]+)_(?P<ver>[^_]+)_[^_]+\.deb$")
 
 _PRODUCT_DEF_NAMES = {"_product", "000product", "000productcompose", "_product:kiwi"}
@@ -150,36 +151,34 @@ def _vercmp(a: str, b: str) -> int:
             ia, ib = int(x), int(y)
             if ia != ib:
                 return -1 if ia < ib else 1
+        elif x.isdigit():
+            return 1
+        elif y.isdigit():
+            return -1
         else:
             return -1 if x < y else 1
     if len(ta) == len(tb):
         return 0
-    return -1 if len(ta) < len(tb) else 1
-
-
-def _pad_ver_tuple(ver: str) -> Tuple[int, ...]:
-    parts = re.split(r"[._-]", ver.split("+", 1)[0])
-    nums: List[int] = []
-    for p in parts:
-        if p.isdigit():
-            nums.append(int(p))
-        else:
-            break
-    return tuple(nums)
+    if len(ta) > len(tb):
+        return -1 if ta[len(tb)] == "~" else 1
+    return 1 if tb[len(ta)] == "~" else -1
 
 
 def compare_evr_direction(old_evr: str, new_evr: str) -> str:
     if old_evr == new_evr:
         return "same"
-    old_ver, _ = split_evr(old_evr)
-    new_ver, _ = split_evr(new_evr)
-    old_t = _pad_ver_tuple(old_ver)
-    new_t = _pad_ver_tuple(new_ver)
-    if old_t and new_t and old_t != new_t:
-        common_len = min(len(old_t), len(new_t))
-        if old_t[:common_len] == new_t[:common_len]:
-            return "upgrade" if len(new_t) > len(old_t) else "downgrade"
-    cmp = _vercmp(old_evr, new_evr)
+
+    def _parts(evr: str) -> Tuple[int, str, str]:
+        epoch, sep, rest = evr.partition(":")
+        version, release = split_evr(rest if sep else evr)
+        epoch_num = int(epoch) if (sep and epoch.isdigit()) else 0
+        return epoch_num, version, release
+
+    old_epoch, old_ver, old_rel = _parts(old_evr)
+    new_epoch, new_ver, new_rel = _parts(new_evr)
+    cmp = (old_epoch > new_epoch) - (old_epoch < new_epoch)
+    if not cmp:
+        cmp = _vercmp(old_ver, new_ver) or _vercmp(old_rel, new_rel)
     if cmp < 0:
         return "upgrade"
     if cmp > 0:
@@ -362,6 +361,18 @@ def classify_container_scope(container_name: str) -> str:
     return "Monitoring / Other"
 
 
+def _combine_scopes(scopes: Set[str]) -> str:
+    if not scopes:
+        return "Monitoring / Other"
+    if len(scopes) == 1:
+        return next(iter(scopes))
+    if "Server" in scopes and "Proxy" in scopes:
+        return "Server & Proxy"
+    if "Monitoring / Other" in scopes:
+        return "Monitoring / Other"
+    return sorted(scopes)[0]
+
+
 def split_evr(evr: str) -> Tuple[str, str]:
     if "-" in evr:
         ver, rel = evr.rsplit("-", 1)
@@ -457,10 +468,10 @@ def _compute_listing_fingerprint(entries: Sequence[Dict[str, str]]) -> str:
     payload = json.dumps(
         sorted(
             (
-                e.get("name", ""),
-                e.get("code", ""),
-                e.get("srcmd5", ""),
-                e.get("verifymd5", ""),
+                e.get("filename", ""),
+                e.get("size", ""),
+                e.get("mtime", ""),
+                e.get("md5", ""),
             )
             for e in entries
         ),
@@ -806,6 +817,11 @@ class ObsClient:
         if listing_fingerprint and cached.get("listing_fingerprint"):
             if cached.get("listing_fingerprint") != listing_fingerprint:
                 return False
+        expected_sha256 = cached.get("sha256", "")
+        if expected_sha256:
+            actual_sha256 = hashlib.sha256(dest_file.read_bytes()).hexdigest()
+            if actual_sha256 != expected_sha256:
+                return False
         return True
 
     def download_binary(
@@ -838,7 +854,8 @@ class ObsClient:
         )
 
         try:
-            # Serialize per-binary downloads across threads/processes.
+            # Serialize per-binary downloads across threads/processes and publish
+            # the payload before the metadata generation record.
             with open(lock_file, "a+", encoding="utf-8") as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                 try:
@@ -847,17 +864,19 @@ class ObsClient:
                     data = self._osc_api_bytes(path)
                     if data is None:
                         return None
+                    digest = hashlib.sha256(data).hexdigest()
                     meta_payload = {
                         "filename": filename,
                         "size": (remote_meta or {}).get("size", str(len(data))),
                         "mtime": (remote_meta or {}).get("mtime", ""),
                         "md5": (remote_meta or {}).get("md5", ""),
+                        "sha256": digest,
                         "listing_fingerprint": listing_fingerprint or "",
                     }
+                    self._atomic_replace_bytes(dest_file, data)
                     self._atomic_replace_bytes(
                         meta_file, json.dumps(meta_payload, sort_keys=True).encode("utf-8")
                     )
-                    self._atomic_replace_bytes(dest_file, data)
                 finally:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         except OSError:
@@ -885,6 +904,7 @@ def log_and_build_repo_summary(
     container_candidates: Sequence[str],
     non_rpm_repos: Set[str],
     meta_cache_ttl: int = 3600,
+    container_repo_spec: str = "auto",
 ) -> dict:
     base_meta = client.list_project_repo_archs(base_project, meta_cache_ttl=meta_cache_ttl)
     target_meta = client.list_project_repo_archs(target_project, meta_cache_ttl=meta_cache_ttl)
@@ -900,7 +920,32 @@ def log_and_build_repo_summary(
         f"| rpm/pkg: {', '.join(shared_rpm_repos) or '(none)'}",
         file=sys.stderr,
     )
-    if not shared_container_candidates:
+    spec_lower = (container_repo_spec or "auto").strip().lower()
+    if spec_lower == "none":
+        pass
+    elif ":" in container_repo_spec:
+        left_spec, right_spec = [p.strip() for p in container_repo_spec.split(":", 1)]
+        left_ok = (
+            left_spec.lower() in {"none", "auto"}
+            or any(r in base_meta for r in _parse_csv_list(left_spec))
+        )
+        right_ok = (
+            right_spec.lower() in {"none", "auto"}
+            or any(r in target_meta for r in _parse_csv_list(right_spec))
+        )
+        if left_ok and right_ok:
+            print(
+                f"[Info] Using asymmetric container repo spec ({container_repo_spec}); "
+                f"skipping shared-repo candidate check.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[Warn] Asymmetric container repo spec ({container_repo_spec}) is missing "
+                f"on one or both sides; continuing with available sources.",
+                file=sys.stderr,
+            )
+    elif not shared_container_candidates:
         print(
             f"[Info] No shared container candidate repos ({', '.join(container_candidates)}) "
             f"between {base_project} and {target_project}; continuing with direct sources / client tools.",
@@ -926,9 +971,14 @@ def infer_side_container_repos(
     if requested.lower() == "none":
         return []
     if requested.lower() != "auto":
-        explicit = [r for r in _parse_csv_list(requested) if r in available]
-        if explicit:
-            return explicit
+        requested_list = _parse_csv_list(requested)
+        missing = [r for r in requested_list if r not in available]
+        if missing:
+            raise RuntimeError(
+                f"Requested container repo(s) not available: {', '.join(missing)} "
+                f"(available: {', '.join(sorted(available)) or 'none'})."
+            )
+        return requested_list
 
     for cand in container_candidates:
         if cand in available:
@@ -1181,19 +1231,20 @@ def collect_container_spdx(
     spdx_by_container: Dict[str, Dict[str, Dict[str, Optional[str]]]] = {}
     disturls_by_container: Dict[str, Dict[str, str]] = {}
 
-    tasks: List[Tuple[str, str]] = []
-    for repo in repos:
+    tasks: List[Tuple[int, str, str, Optional[int]]] = []
+    for repo_idx, repo in enumerate(repos):
         entries = client.list_build_package_entries(project, repo, arch)
         for ent in entries:
             pkg_name = ent.get("name", "")
             if not pkg_name or _is_patchinfo_or_product_pkg(pkg_name):
                 continue
+            _, incident, _ = parse_container_package_name(pkg_name)
             key = normalize_container_key(pkg_name)
             if filter_re and not filter_re.search(key):
                 continue
-            tasks.append((repo, pkg_name))
+            tasks.append((repo_idx, repo, pkg_name, incident))
 
-    def _fetch_one(repo: str, pkg_name: str):
+    def _fetch_one(repo_idx: int, repo: str, pkg_name: str, incident: Optional[int]):
         bins = client.list_binary_entries(project, repo, arch, pkg_name)
         spdx_bins = [
             b for b in bins
@@ -1219,18 +1270,27 @@ def collect_container_spdx(
             return None
         rpms, durls = _parse_spdx_packages(doc)
         key = normalize_container_key(pkg_name)
-        return key, rpms, durls
+        rank = (incident if incident is not None else -1, -repo_idx, pkg_name)
+        return rank, key, rpms, durls
 
     if not tasks:
         return spdx_by_container, disturls_by_container
 
+    best_rank_by_key: Dict[str, Tuple[int, int, str]] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_fetch_one, repo, pkg) for repo, pkg in tasks]
+        futures = [
+            pool.submit(_fetch_one, repo_idx, repo, pkg, incident)
+            for repo_idx, repo, pkg, incident in tasks
+        ]
         for fut in as_completed(futures):
             res = fut.result()
             if not res:
                 continue
-            key, rpms, durls = res
+            rank, key, rpms, durls = res
+            prev = best_rank_by_key.get(key)
+            if prev is not None and rank <= prev:
+                continue
+            best_rank_by_key[key] = rank
             if rpms:
                 spdx_by_container[key] = rpms
             if durls:
@@ -1302,21 +1362,26 @@ def render_cross_arch_drift(reports_by_arch: Dict[str, dict]) -> str:
         return ""
 
     lines = ["## 4. Cross-Architecture Drift (Divergences Only)", ""]
-    sets_by_arch = {
-        a: set(reports_by_arch[a]["containers_spdx"]["matched_containers"])
-        for a in arches
-    }
-    union_containers = sorted(set().union(*sets_by_arch.values()))
-    asym = [
-        f"`{c}` (present in: {', '.join(a for a in arches if c in sets_by_arch[a])})"
-        for c in union_containers
-        if not all(c in sets_by_arch[a] for a in arches)
-    ]
-    if asym:
-        lines.append("### Container Presence Differences")
-        for entry in asym:
-            lines.append(f"- {entry}")
-        lines.append("")
+    for side, only_key in (
+        ("Base", "base_only_containers"),
+        ("Target", "target_only_containers"),
+    ):
+        sets_by_arch = {
+            a: set(reports_by_arch[a]["containers_spdx"]["matched_containers"])
+            | set(reports_by_arch[a]["containers_spdx"].get(only_key, []))
+            for a in arches
+        }
+        union_containers = sorted(set().union(*sets_by_arch.values()))
+        asym = [
+            f"`{c}` (present in: {', '.join(a for a in arches if c in sets_by_arch[a])})"
+            for c in union_containers
+            if not all(c in sets_by_arch[a] for a in arches)
+        ]
+        if asym:
+            lines.append(f"### {side} Container Presence Differences")
+            for entry in asym:
+                lines.append(f"- {entry}")
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -1424,23 +1489,8 @@ def _filter_recent_cves(cves: Sequence[str], min_year: int) -> List[str]:
 
 
 def _collapse_scope_items(items: List[dict]) -> List[dict]:
-    by_parent = {it["parent"]: it for it in items}
-    collapsed: List[dict] = []
-    for it in items:
-        parent = it["parent"]
-        matched_base = next(
-            (
-                b for b in by_parent
-                if b != parent
-                and parent.startswith(f"{b}-")
-                and by_parent[b].get("transitions") == it.get("transitions")
-                and by_parent[b].get("containers") == it.get("containers")
-            ),
-            None,
-        )
-        if matched_base is None:
-            collapsed.append(it)
-    return collapsed
+    # Preserve distinct source-package identities rather than collapsing by name prefix.
+    return items
 
 
 def _summarize_changes_diff(changes_diff: str, max_items: int = 2) -> List[str]:
@@ -1490,7 +1540,11 @@ def _extract_cve_change_lines(changes_diff: str, max_lines: int = 3) -> List[str
             continue
         if re.search(r"\bCVE[-#]\d{4}-\d+\b", line, re.IGNORECASE):
             cleaned = re.sub(r"^[-*]\s*", "", line).strip().rstrip(".")
-            if re.search(r"\b(?:via|by|for|of|to|the|and|or)$", cleaned, re.IGNORECASE):
+            if re.search(
+                r"\b(?:via|by|for|of|to|the|and|or|to\s+fix|to\s+version)$",
+                cleaned,
+                re.IGNORECASE,
+            ):
                 continue
             if cleaned and cleaned not in hits:
                 hits.append(cleaned)
@@ -1641,6 +1695,12 @@ def render_asciidoc(
         lines.extend(["", _safe_format_text(update_note.strip(), fmt_map)])
 
     non_bsc_refs: List[str] = []
+    surfaced_cves: Set[str] = {
+        c.strip().upper() for c in spdx.get("enriched_issues", {}).get("cves", [])
+    }
+    surfaced_bscs: Set[str] = {
+        b.strip().lower() for b in spdx.get("enriched_issues", {}).get("bscs", [])
+    }
 
     # Collect 2025+ CVE highlights first, then splice them at highlight_insert_idx
     # once scope/client sections determine highlighted_pkgs (avoids duplicates).
@@ -1649,11 +1709,15 @@ def render_asciidoc(
     for parent in sorted(enr.keys()):
         if parent not in modified_src:
             continue
+        seen_cve_pkgs.add(parent)
         info = enr[parent]
-        cves = _filter_recent_cves(info.get("cves", []), cve_min_year)
+        attrs = info.get("cve_attribution")
+        source_cves = attrs.get("new_fix_cves", []) if isinstance(attrs, dict) else info.get("cves", [])
+        cves = _filter_recent_cves(source_cves, cve_min_year)
         if not cves:
             continue
-        seen_cve_pkgs.add(parent)
+        surfaced_cves.update(c.strip().upper() for c in cves)
+        surfaced_bscs.update(b.strip().lower() for b in info.get("bscs", []))
         for b in info.get("bscs", []):
             if _fmt_bsc_link(b) is None:
                 non_bsc_refs.append(f"{parent}: {b}")
@@ -1670,9 +1734,13 @@ def render_asciidoc(
         if pkg in seen_cve_pkgs or pkg.endswith("-aggregate"):
             continue
         info = modified_src[pkg]
-        cves = _filter_recent_cves(info.get("cves", []), cve_min_year)
+        attrs = info.get("cve_attribution")
+        source_cves = attrs.get("new_fix_cves", []) if isinstance(attrs, dict) else info.get("cves", [])
+        cves = _filter_recent_cves(source_cves, cve_min_year)
         if not cves:
             continue
+        surfaced_cves.update(c.strip().upper() for c in cves)
+        surfaced_bscs.update(b.strip().lower() for b in info.get("bscs", []))
         for b in info.get("bscs", []):
             if _fmt_bsc_link(b) is None:
                 non_bsc_refs.append(f"{pkg}: {b}")
@@ -1708,9 +1776,11 @@ def render_asciidoc(
             parent = item["parent"]
             rendered_scope_parents.add(parent)
             info = enr.get(parent, {})
-            attrs = info.get("cve_attribution", {})
-            cves = attrs.get("new_fix_cves", []) or info.get("cves", [])
+            attrs = info.get("cve_attribution")
+            cves = attrs.get("new_fix_cves", []) if isinstance(attrs, dict) else info.get("cves", [])
             raw_bscs = info.get("bscs", [])
+            surfaced_cves.update(c.strip().upper() for c in cves)
+            surfaced_bscs.update(b.strip().lower() for b in raw_bscs)
             for b in raw_bscs:
                 if _fmt_bsc_link(b) is None:
                     non_bsc_refs.append(f"{parent}: {b}")
@@ -1769,6 +1839,8 @@ def render_asciidoc(
                 info = modified_src[pkg]
                 cves = info.get("cves", [])
                 raw_bscs = info.get("bscs", [])
+                surfaced_cves.update(c.strip().upper() for c in cves)
+                surfaced_bscs.update(b.strip().lower() for b in raw_bscs)
                 for b in raw_bscs:
                     if _fmt_bsc_link(b) is None:
                         non_bsc_refs.append(f"{pkg}: {b}")
@@ -1814,6 +1886,8 @@ def render_asciidoc(
             info = modified_src[pkg]
             cves = info.get("cves") or []
             raw_bscs = info.get("bscs") or []
+            surfaced_cves.update(c.strip().upper() for c in cves)
+            surfaced_bscs.update(b.strip().lower() for b in raw_bscs)
             for b in raw_bscs:
                 if _fmt_bsc_link(b) is None:
                     non_bsc_refs.append(f"{pkg}: {b}")
@@ -1879,9 +1953,36 @@ def render_asciidoc(
         ]
         lines[highlight_insert_idx:highlight_insert_idx] = highlight_lines
 
+    # Scan emitted non-comment AsciiDoc lines so CVEs and bugs already rendered in
+    # bullet prose (including unchanged-parent fallback summaries) are not echoed.
+    for ln in lines:
+        if ln.lstrip().startswith("//"):
+            continue
+        for m in re.finditer(r"\bCVE[-#]\d{4}-\d+\b", ln, re.IGNORECASE):
+            canon = canonicalize_cve_id(m.group(0))
+            if canon:
+                surfaced_cves.add(canon)
+        for m in _INLINE_BSC_RE.finditer(ln):
+            surfaced_bscs.add(f"bsc#{m.group(1)}")
+        for m in _BUGZILLA_URL_ID_RE.finditer(ln):
+            surfaced_bscs.add(f"bsc#{m.group(1)}")
+
+    def _norm_bsc_key(raw: str) -> str:
+        tok = raw.strip().lower()
+        m = re.match(r"^(?:bsc|bnc)#(\d+)$", tok)
+        return f"bsc#{m.group(1)}" if m else tok
+
+    surfaced_bscs_norm = {_norm_bsc_key(b) for b in surfaced_bscs}
+
     cand = spdx.get("candidate_issues", {})
-    cand_cves = cand.get("cves", [])
-    cand_bscs = cand.get("bscs", [])
+    cand_cves = [
+        c for c in cand.get("cves", [])
+        if (canonicalize_cve_id(c) or c.strip().upper()) not in surfaced_cves
+    ]
+    cand_bscs = [
+        b for b in cand.get("bscs", [])
+        if _norm_bsc_key(b) not in surfaced_bscs_norm
+    ]
     retro_cves = spdx.get("enriched_issues", {}).get("retroactive_cves", [])
     direct_findings = direct_src.get("invalid_tracker_findings", [])
 
@@ -1940,7 +2041,10 @@ def render_markdown(
     if src.get("modified"):
         for pkg in sorted(src["modified"].keys()):
             info = src["modified"][pkg]
-            refs = ", ".join(info.get("cves", []) + info.get("bscs", []))
+            refs_list = list(info.get("cves", [])) + list(info.get("bscs", []))
+            if include_internal_issues:
+                refs_list.extend(info.get("internal_issues", []))
+            refs = ", ".join(refs_list)
             notes = _summarize_changes_diff(info.get("changes_diff", ""), max_items=1)
             extra = f" — {notes[0]}" if notes else ""
             lines.append(f"- **`{pkg}`**{f' ({refs})' if refs else ''}{extra}")
@@ -1991,8 +2095,29 @@ def render_markdown(
 # --- Diff orchestration & report assembly -----------------------------------
 
 
+def _apply_internal_issue_filter(report: dict, include_internal: bool) -> dict:
+    if include_internal:
+        return report
+    direct = report.get("direct_sources", {})
+    direct["all_internal_issues"] = []
+    for info in (direct.get("modified") or {}).values():
+        if isinstance(info, dict):
+            info["internal_issues"] = []
+
+    cont = report.get("containers_spdx", {})
+    for info in (cont.get("parent_enrichment") or {}).values():
+        if isinstance(info, dict):
+            info["internal_issues"] = []
+    for bucket_name in ("enriched_issues", "candidate_issues"):
+        bucket = cont.get(bucket_name)
+        if isinstance(bucket, dict):
+            bucket["internal_issues"] = []
+    return report
+
+
 def _build_spdx_analysis(
     client: ObsClient,
+    base_project: str,
     target_project: str,
     matched_containers: List[str],
     base_spdx: Dict[str, Dict[str, Dict[str, Optional[str]]]],
@@ -2081,7 +2206,7 @@ def _build_spdx_analysis(
         kind = classify_transition_set(transitions)
         direction_summary = summarize_directions(data["directions"])
         scopes = {classify_container_scope(c) for c in containers}
-        scope = "Server & Proxy" if len(scopes) > 1 else next(iter(scopes))
+        scope = _combine_scopes(scopes)
 
         agg_serialized[parent] = {
             "parent": parent,
@@ -2114,6 +2239,11 @@ def _build_spdx_analysis(
     all_internal: Set[str] = set()
     all_other: Set[str] = set()
 
+    candidate_refs: Dict[str, Set[str]] = {
+        k: set()
+        for k in ("cves", "bscs", "jscs", "fates", "ghs", "internal_issues", "other_issues")
+    }
+
     for parent in sorted(agg_serialized.keys()):
         direct = modified_details.get(parent)
         if direct:
@@ -2127,9 +2257,59 @@ def _build_spdx_analysis(
                 "other_issues": direct.get("other_issues", []),
             }
             diff_txt = direct.get("changes_diff", "")
+            is_retro = bool(_RETRO_HINT_RE.search(diff_txt or ""))
+            for c in refs["cves"]:
+                all_cves.add(c)
+                if is_retro:
+                    retro_cves.add(c)
+                else:
+                    new_fix_cves.add(c)
+            all_bscs.update(refs["bscs"])
+            all_jscs.update(refs["jscs"])
+            all_fates.update(refs["fates"])
+            all_ghs.update(refs["ghs"])
+            all_internal.update(refs["internal_issues"])
+            all_other.update(refs["other_issues"])
+
+            parent_enrichment[parent] = {
+                **refs,
+                "changes_summary": _summarize_changes_diff(diff_txt, max_items=1),
+                "cve_attribution": {
+                    "new_fix_cves": sorted(c for c in refs["cves"] if not is_retro),
+                    "retroactive_cves": sorted(refs["cves"]) if is_retro else [],
+                },
+            }
         else:
-            ch_txt = client.fetch_changes_file(target_project, parent)
-            if not ch_txt:
+            # Unchanged direct source: compare base vs target .changes if available,
+            # otherwise treat fallback/full changelog matches as unverified candidates.
+            base_ch = client.fetch_changes_file(base_project, parent)
+            target_ch = client.fetch_changes_file(target_project, parent)
+            if base_ch or target_ch:
+                diff_txt, refs, hash_rows = extract_added_changes(base_ch, target_ch, compiled_trackers)
+                for row in hash_rows:
+                    invalid_findings.append({"parent": parent, "source": f"{target_project}/{parent}", **row})
+                is_retro = bool(_RETRO_HINT_RE.search(diff_txt or ""))
+                for c in refs["cves"]:
+                    all_cves.add(c)
+                    if is_retro:
+                        retro_cves.add(c)
+                    else:
+                        new_fix_cves.add(c)
+                all_bscs.update(refs["bscs"])
+                all_jscs.update(refs["jscs"])
+                all_fates.update(refs["fates"])
+                all_ghs.update(refs["ghs"])
+                all_internal.update(refs["internal_issues"])
+                all_other.update(refs["other_issues"])
+                parent_enrichment[parent] = {
+                    **refs,
+                    "changes_summary": _summarize_changes_diff(diff_txt, max_items=1),
+                    "cve_attribution": {
+                        "new_fix_cves": sorted(c for c in refs["cves"] if not is_retro),
+                        "retroactive_cves": sorted(refs["cves"]) if is_retro else [],
+                    },
+                }
+            else:
                 # Fall back to the OBS/IBS maintenance project encoded in SPDX disturl
                 # when product/CR projects do not host upstream SLE .changes directly.
                 fallback_sources: List[Tuple[str, str]] = []
@@ -2156,39 +2336,33 @@ def _build_spdx_analysis(
                                 if (m_proj, cand_pkg) not in seen_src:
                                     seen_src.add((m_proj, cand_pkg))
                                     fallback_sources.append((m_proj, cand_pkg))
+                ch_txt = ""
                 for fb_proj, fb_pkg in fallback_sources:
                     raw_fb = client.fetch_changes_file(fb_proj, fb_pkg)
                     if raw_fb:
                         ch_txt = _latest_changes_block(raw_fb)
                         break
-            refs = extract_refs_from_text(ch_txt, compiled_trackers)
-            diff_txt = ch_txt
-            _, hash_rows = find_changes_hash_cves(ch_txt)
-            for row in hash_rows:
-                invalid_findings.append({"parent": parent, "source": f"{target_project}/{parent}", **row})
-
-        is_retro = bool(_RETRO_HINT_RE.search(diff_txt or ""))
-        for c in refs["cves"]:
-            all_cves.add(c)
-            if is_retro:
-                retro_cves.add(c)
-            else:
-                new_fix_cves.add(c)
-        all_bscs.update(refs["bscs"])
-        all_jscs.update(refs["jscs"])
-        all_fates.update(refs["fates"])
-        all_ghs.update(refs["ghs"])
-        all_internal.update(refs["internal_issues"])
-        all_other.update(refs["other_issues"])
-
-        parent_enrichment[parent] = {
-            **refs,
-            "changes_summary": _summarize_changes_diff(diff_txt, max_items=1),
-            "cve_attribution": {
-                "new_fix_cves": sorted(c for c in refs["cves"] if not is_retro),
-                "retroactive_cves": sorted(refs["cves"]) if is_retro else [],
-            },
-        }
+                refs = extract_refs_from_text(ch_txt, compiled_trackers)
+                for k in candidate_refs:
+                    candidate_refs[k].update(refs.get(k, []))
+                _, hash_rows = find_changes_hash_cves(ch_txt)
+                for row in hash_rows:
+                    invalid_findings.append({"parent": parent, "source": f"{target_project}/{parent}", **row})
+                parent_enrichment[parent] = {
+                    "cves": [],
+                    "bscs": [],
+                    "jscs": [],
+                    "fates": [],
+                    "ghs": [],
+                    "internal_issues": [],
+                    "other_issues": [],
+                    "candidate_refs": refs,
+                    "changes_summary": _summarize_changes_diff(ch_txt, max_items=1),
+                    "cve_attribution": {
+                        "new_fix_cves": [],
+                        "retroactive_cves": [],
+                    },
+                }
 
     return {
         "matched_containers": matched_containers,
@@ -2208,9 +2382,7 @@ def _build_spdx_analysis(
             "internal_issues": sorted(all_internal),
             "other_issues": sorted(all_other),
         },
-        "candidate_issues": {
-            k: [] for k in ("cves", "bscs", "jscs", "fates", "ghs", "internal_issues", "other_issues")
-        },
+        "candidate_issues": {k: sorted(v) for k, v in candidate_refs.items()},
         "invalid_tracker_findings": invalid_findings,
         "per_container": per_container,
         "added_rpms_by_container": added_rpms_by_container,
@@ -2248,13 +2420,9 @@ def run_single_arch_diff(
         r for r, archs in repo_summary["target"].items() if not archs or arch in archs
     ]
 
-    base_container_repos = infer_side_container_repos(
-        args.container_repo, base_proj_repos, container_candidates, allow_images_fallback=False
-    )
-    target_container_repos = infer_side_container_repos(
-        args.container_repo, target_proj_repos, container_candidates, allow_images_fallback=False
-    )
     container_repos: List[str] = []
+    base_container_repos: List[str] = []
+    target_container_repos: List[str] = []
     if args.container_repo.lower() != "none":
         asym_pair = _parse_asymmetric_container_repo_spec(
             args.container_repo, base_proj_repos, target_proj_repos, container_candidates
@@ -2262,25 +2430,32 @@ def run_single_arch_diff(
         if asym_pair is not None:
             base_container_repos, target_container_repos = asym_pair
             container_repos = sorted(set(base_container_repos) | set(target_container_repos))
-        elif base_container_repos and target_container_repos:
-            container_repos = sorted(set(base_container_repos) | set(target_container_repos))
         else:
-            try:
-                shared_c = resolve_repos(
-                    args.container_repo,
-                    base_proj_repos,
-                    target_proj_repos,
-                    is_container=True,
-                    container_candidates=container_candidates,
-                    non_rpm_repos=non_rpm_repos,
-                    priority_prefixes=build_repo_priority,
-                    fallback_repos=build_repo_fallback,
-                )
-                base_container_repos = base_container_repos or shared_c
-                target_container_repos = target_container_repos or shared_c
+            base_container_repos = infer_side_container_repos(
+                args.container_repo, base_proj_repos, container_candidates, allow_images_fallback=False
+            )
+            target_container_repos = infer_side_container_repos(
+                args.container_repo, target_proj_repos, container_candidates, allow_images_fallback=False
+            )
+            if base_container_repos and target_container_repos:
                 container_repos = sorted(set(base_container_repos) | set(target_container_repos))
-            except RuntimeError:
-                container_repos = []
+            else:
+                try:
+                    shared_c = resolve_repos(
+                        args.container_repo,
+                        base_proj_repos,
+                        target_proj_repos,
+                        is_container=True,
+                        container_candidates=container_candidates,
+                        non_rpm_repos=non_rpm_repos,
+                        priority_prefixes=build_repo_priority,
+                        fallback_repos=build_repo_fallback,
+                    )
+                    base_container_repos = base_container_repos or shared_c
+                    target_container_repos = target_container_repos or shared_c
+                    container_repos = sorted(set(base_container_repos) | set(target_container_repos))
+                except RuntimeError:
+                    container_repos = []
 
     build_repos = resolve_repos(
         args.build_repo,
@@ -2298,10 +2473,11 @@ def run_single_arch_diff(
     target_spdx: Dict[str, Dict[str, Dict[str, Optional[str]]]] = {}
     target_disturls: Dict[str, Dict[str, str]] = {}
 
-    if base_container_repos and target_container_repos:
+    if base_container_repos:
         base_spdx, _ = collect_container_spdx(
             client, args.base_project, base_container_repos, arch, filter_re, args.workers
         )
+    if target_container_repos:
         target_spdx, target_disturls = collect_container_spdx(
             client, args.target_project, target_container_repos, arch, filter_re, args.workers
         )
@@ -2309,6 +2485,7 @@ def run_single_arch_diff(
     matched_containers = sorted(base_spdx.keys() & target_spdx.keys())
     spdx_section = _build_spdx_analysis(
         client=client,
+        base_project=args.base_project,
         target_project=args.target_project,
         matched_containers=matched_containers,
         base_spdx=base_spdx,
@@ -2320,7 +2497,7 @@ def run_single_arch_diff(
         workers=args.workers,
     )
 
-    return {
+    report = {
         "metadata": {
             "api_url": client.api_url,
             "base_project": args.base_project,
@@ -2349,6 +2526,7 @@ def run_single_arch_diff(
         },
         "containers_spdx": spdx_section,
     }
+    return _apply_internal_issue_filter(report, args.include_internal_issues)
 
 
 def main() -> int:
@@ -2364,20 +2542,20 @@ def main() -> int:
         epilog=(
             "Examples:\n"
             "  # MLM 5.2 Update vs CR:ToTest (asymmetric container/images repos, fresh IBS fetch)\n"
-            "  ./uyuni_obs_diff.py \\\n"
+            "  ./bin/uyuni_obs_diff.py \\\n"
             "    --base-project SUSE:SLE-15-SP7:Update:Products:MultiLinuxManager52:Update \\\n"
             "    --target-project SUSE:SLE-15-SP7:Update:Products:MultiLinuxManager52:Update:CR:ToTest \\\n"
             "    --api-url https://api.suse.de --container-repo containerfile:images \\\n"
             "    --include-internal-issues --refresh-cache --workers 2 --request-delay 0.25 \\\n"
             "    --base-version Update --target-version CR:ToTest --run-id mlm52-cr-totest\n\n"
             "  # SLE15 Uyuni Client Tools (RPM/client-tools only, skip container SPDX probing)\n"
-            "  ./uyuni_obs_diff.py \\\n"
+            "  ./bin/uyuni_obs_diff.py \\\n"
             "    --base-project systemsmanagement:Uyuni:Stable:SLE15-Uyuni-Client-Tools \\\n"
             "    --target-project systemsmanagement:Uyuni:Master:SLE15-Uyuni-Client-Tools \\\n"
             "    --container-repo none --build-repo auto --include-internal-issues \\\n"
             "    --base-version Stable --target-version Master --run-id uyuni-sle15-client-tools\n\n"
             "  # Uyuni Stable vs Master (shared containerfile/SPDX + direct sources)\n"
-            "  ./uyuni_obs_diff.py \\\n"
+            "  ./bin/uyuni_obs_diff.py \\\n"
             "    --base-project systemsmanagement:Uyuni:Stable \\\n"
             "    --target-project systemsmanagement:Uyuni:Master \\\n"
             "    --container-repo auto --include-internal-issues \\\n"
@@ -2450,6 +2628,7 @@ def main() -> int:
             container_candidates=container_candidates,
             non_rpm_repos=non_rpm_repos,
             meta_cache_ttl=args.meta_cache_ttl,
+            container_repo_spec=args.container_repo,
         )
         raw_trackers = client.fetch_issue_trackers(cache_ttl=args.tracker_cache_ttl)
         compiled_trackers = compile_issue_trackers(raw_trackers)
@@ -2513,16 +2692,37 @@ def main() -> int:
 
     deb_binary_diffs: Dict[str, dict] = {}
     if args.include_deb:
+        base_meta = repo_summary.get("base") or {}
+        target_meta = repo_summary.get("target") or {}
         shared_repos = repo_summary.get("shared", [])
+        if args.build_repo.lower() == "none":
+            deb_repos = []
+        elif args.build_repo.lower() != "auto":
+            requested_build_repos = _parse_csv_list(args.build_repo)
+            deb_repos = [
+                r for r in requested_build_repos
+                if r in base_meta and r in target_meta
+            ]
+        else:
+            deb_repos = resolve_repos(
+                args.build_repo,
+                list(base_meta.keys()),
+                list(target_meta.keys()),
+                is_container=False,
+                container_candidates=container_candidates,
+                non_rpm_repos=non_rpm_repos,
+                priority_prefixes=build_repo_priority,
+                fallback_repos=build_repo_fallback,
+            ) or shared_repos
         deb_binary_diffs = collect_deb_binary_diffs(
             client=client,
             base_project=args.base_project,
             target_project=args.target_project,
-            repos=shared_repos,
+            repos=deb_repos,
             packages=sorted(known_source_pkgs),
             workers=args.workers,
-            base_repo_archs=repo_summary.get("base"),
-            target_repo_archs=repo_summary.get("target"),
+            base_repo_archs=base_meta,
+            target_repo_archs=target_meta,
         )
 
     all_refs_sorted = {k: sorted(v) for k, v in agg_refs.items()}
